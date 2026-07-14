@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PIOX_VERSION="0.1.0"
+CONFIG_FILE="${PIOX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/piox/config}"
+
+if [[ -r "$CONFIG_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+fi
+
+if [[ -n "${PLATFORMIO_CORE_DIR:-}" ]]; then
+    export PLATFORMIO_CORE_DIR
+fi
+
+POWERSHELL="${PIOX_POWERSHELL:-powershell.exe}"
+WSLPATH="${PIOX_WSLPATH:-wslpath}"
+BAUD="${PIOX_BAUD:-460800}"
+CHIP="${PIOX_CHIP:-esp32s3}"
+FLASH_MODE="${PIOX_FLASH_MODE:-dio}"
+FLASH_FREQ="${PIOX_FLASH_FREQ:-80m}"
+FLASH_SIZE="${PIOX_FLASH_SIZE:-8MB}"
+
+PARTITIONS_OFFSET="${PIOX_PARTITIONS_OFFSET:-0x8000}"
+BOOT_APP0_OFFSET="${PIOX_BOOT_APP0_OFFSET:-0xe000}"
+FIRMWARE_OFFSET="${PIOX_FIRMWARE_OFFSET:-0x10000}"
+PROGNAME="${PIOX_PROGNAME:-firmware}"
+
+usage()
+{
+    cat <<'EOF'
+piox - PlatformIO build and Windows COM flashing helper for WSL2
+
+Usage:
+  piox build
+  piox flash <COM-port>
+  piox all <COM-port>
+  piox ports
+  piox doctor
+  piox version
+
+Examples:
+  piox build
+  piox flash com6
+  piox all COM6
+
+Run piox in a PlatformIO project or one of its subdirectories.
+EOF
+}
+
+log()
+{
+    printf '[piox] %s\n' "$*"
+}
+
+die()
+{
+    printf '[piox] error: %s\n' "$*" >&2
+    exit 1
+}
+
+resolve_pio()
+{
+    if [[ -n "${PIOX_PIO:-}" ]]; then
+        [[ -x "$PIOX_PIO" ]] || die "PIOX_PIO is not executable: $PIOX_PIO"
+        printf '%s\n' "$PIOX_PIO"
+        return
+    fi
+
+    if command -v pio >/dev/null 2>&1; then
+        command -v pio
+        return
+    fi
+
+    if [[ -x "$HOME/.platformio/penv/bin/pio" ]]; then
+        printf '%s\n' "$HOME/.platformio/penv/bin/pio"
+        return
+    fi
+
+    die "PlatformIO not found; install it or set PIOX_PIO"
+}
+
+find_project_dir()
+{
+    local dir="$PWD"
+    while [[ "$dir" != "/" ]]; do
+        if [[ -f "$dir/platformio.ini" ]]; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+        dir="$(dirname "$dir")"
+    done
+    return 1
+}
+
+load_project()
+{
+    PIO="$(resolve_pio)"
+    PROJECT_DIR="$(find_project_dir)" || die "platformio.ini not found in this directory or its parents"
+
+    local config
+    config="$("$PIO" project config --project-dir "$PROJECT_DIR")"
+
+    if [[ -n "${PIOX_ENV:-}" ]]; then
+        ENVIRONMENT="$PIOX_ENV"
+    else
+        ENVIRONMENT="$(printf '%s\n' "$config" | sed -n 's/^env:\([^[:space:]]*\)$/\1/p' | head -n 1)"
+    fi
+    [[ -n "$ENVIRONMENT" ]] || die "PlatformIO environment not found; set PIOX_ENV"
+
+    local configured_build_dir
+    configured_build_dir="$(printf '%s\n' "$config" | sed -n 's/^build_dir[[:space:]]*=[[:space:]]*//p' | head -n 1)"
+    PROJECT_BUILD_DIR="${configured_build_dir:-$PROJECT_DIR/.pio/build}"
+    BUILD_DIR="$PROJECT_BUILD_DIR/$ENVIRONMENT"
+
+    if [[ -z "${PLATFORMIO_CORE_DIR:-}" ]]; then
+        PLATFORMIO_CORE_DIR="$(printf '%s\n' "$config" | sed -n 's/^core_dir[[:space:]]*=[[:space:]]*//p' | head -n 1)"
+        export PLATFORMIO_CORE_DIR
+    fi
+}
+
+build_project()
+{
+    load_project
+    log "project: $PROJECT_DIR"
+    log "environment: $ENVIRONMENT"
+    "$PIO" run --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT"
+}
+
+resolve_esptool()
+{
+    if [[ -n "${PIOX_ESPTOOL_WIN:-}" ]]; then
+        printf '%s\n' "$PIOX_ESPTOOL_WIN"
+        return
+    fi
+
+    local result
+    result="$("$POWERSHELL" -NoProfile -Command \
+        "(Get-Command esptool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)" \
+        | tr -d '\r')"
+    [[ -n "$result" ]] || die "Windows esptool.exe not found; install esptool or set PIOX_ESPTOOL_WIN"
+    printf '%s\n' "$result"
+}
+
+find_boot_app0()
+{
+    local candidate
+    candidate="$PLATFORMIO_CORE_DIR/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
+    if [[ -f "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return
+    fi
+
+    find "$PLATFORMIO_CORE_DIR/packages" -type f -path '*/tools/partitions/boot_app0.bin' -print -quit 2>/dev/null
+}
+
+bootloader_offset()
+{
+    if [[ -n "${PIOX_BOOTLOADER_OFFSET:-}" ]]; then
+        printf '%s\n' "$PIOX_BOOTLOADER_OFFSET"
+    elif [[ "$CHIP" == "esp32" ]]; then
+        printf '0x1000\n'
+    else
+        printf '0x0\n'
+    fi
+}
+
+ps_quote()
+{
+    local value="${1//\'/\'\'}"
+    printf "'%s'" "$value"
+}
+
+flash_project()
+{
+    local port="${1^^}"
+    [[ "$port" =~ ^COM[0-9]+$ ]] || die "invalid Windows COM port: $1"
+
+    load_project
+
+    local bootloader="$BUILD_DIR/bootloader.bin"
+    local partitions="$BUILD_DIR/partitions.bin"
+    local firmware="$BUILD_DIR/$PROGNAME.bin"
+    local boot_app0
+    boot_app0="$(find_boot_app0)"
+
+    [[ -f "$bootloader" ]] || die "missing $bootloader; run 'piox build' first"
+    [[ -f "$partitions" ]] || die "missing $partitions; run 'piox build' first"
+    [[ -f "$firmware" ]] || die "missing $firmware; run 'piox build' first"
+    [[ -f "$boot_app0" ]] || die "boot_app0.bin not found in PlatformIO packages"
+
+    command -v "$WSLPATH" >/dev/null 2>&1 || die "wslpath not found"
+    command -v "$POWERSHELL" >/dev/null 2>&1 || die "powershell.exe not found; piox flash requires WSL2"
+
+    local esptool_win
+    esptool_win="$(resolve_esptool)"
+
+    local bootloader_win partitions_win boot_app0_win firmware_win
+    bootloader_win="$("$WSLPATH" -w "$bootloader")"
+    partitions_win="$("$WSLPATH" -w "$partitions")"
+    boot_app0_win="$("$WSLPATH" -w "$boot_app0")"
+    firmware_win="$("$WSLPATH" -w "$firmware")"
+
+    local esptool_q bootloader_q partitions_q boot_app0_q firmware_q port_q
+    esptool_q="$(ps_quote "$esptool_win")"
+    bootloader_q="$(ps_quote "$bootloader_win")"
+    partitions_q="$(ps_quote "$partitions_win")"
+    boot_app0_q="$(ps_quote "$boot_app0_win")"
+    firmware_q="$(ps_quote "$firmware_win")"
+    port_q="$(ps_quote "$port")"
+
+    log "project: $PROJECT_DIR"
+    log "environment: $ENVIRONMENT"
+    log "Windows port: $port"
+    log "chip: $CHIP, flash: $FLASH_MODE/$FLASH_FREQ/$FLASH_SIZE"
+
+    local ps_command
+    ps_command="& $esptool_q --chip $CHIP --port $port_q --baud $BAUD --before default-reset --after hard-reset write-flash --flash-mode $FLASH_MODE --flash-freq $FLASH_FREQ --flash-size $FLASH_SIZE $(bootloader_offset) $bootloader_q $PARTITIONS_OFFSET $partitions_q $BOOT_APP0_OFFSET $boot_app0_q $FIRMWARE_OFFSET $firmware_q; exit \$LASTEXITCODE"
+
+    "$POWERSHELL" -NoProfile -Command "$ps_command"
+    log "flash complete: $port"
+}
+
+list_ports()
+{
+    command -v "$POWERSHELL" >/dev/null 2>&1 || die "powershell.exe not found; piox ports requires WSL2"
+    "$POWERSHELL" -NoProfile -Command \
+        "Get-CimInstance Win32_SerialPort | Select-Object DeviceID,Name,PNPDeviceID | Format-Table -AutoSize"
+}
+
+doctor()
+{
+    local failed=0
+    log "piox $PIOX_VERSION"
+
+    if PIO="$(resolve_pio 2>/dev/null)"; then
+        log "PlatformIO: $PIO"
+        "$PIO" --version
+    else
+        log "PlatformIO: not found"
+        failed=1
+    fi
+
+    if command -v "$POWERSHELL" >/dev/null 2>&1; then
+        log "PowerShell: $(command -v "$POWERSHELL")"
+        if esptool="$(resolve_esptool 2>/dev/null)"; then
+            log "Windows esptool: $esptool"
+        else
+            log "Windows esptool: not found"
+            failed=1
+        fi
+    else
+        log "PowerShell: not found"
+        failed=1
+    fi
+
+    if project="$(find_project_dir)"; then
+        log "project: $project"
+    else
+        log "project: not found from $PWD"
+    fi
+
+    return "$failed"
+}
+
+command_name="${1:-help}"
+case "$command_name" in
+    build)
+        [[ $# -eq 1 ]] || die "usage: piox build"
+        build_project
+        ;;
+    flash)
+        [[ $# -eq 2 ]] || die "usage: piox flash <COM-port>"
+        flash_project "$2"
+        ;;
+    all)
+        [[ $# -eq 2 ]] || die "usage: piox all <COM-port>"
+        build_project
+        flash_project "$2"
+        ;;
+    ports)
+        [[ $# -eq 1 ]] || die "usage: piox ports"
+        list_ports
+        ;;
+    doctor)
+        [[ $# -eq 1 ]] || die "usage: piox doctor"
+        doctor
+        ;;
+    version|--version)
+        printf 'piox %s\n' "$PIOX_VERSION"
+        if PIO="$(resolve_pio 2>/dev/null)"; then
+            "$PIO" --version
+        fi
+        if command -v "$POWERSHELL" >/dev/null 2>&1; then
+            if esptool="$(resolve_esptool 2>/dev/null)"; then
+                "$POWERSHELL" -NoProfile -Command "& '$(printf '%s' "$esptool" | sed "s/'/''/g")' version"
+            fi
+        fi
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        usage >&2
+        die "unknown command: $command_name"
+        ;;
+esac

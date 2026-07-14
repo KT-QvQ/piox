@@ -1,0 +1,27 @@
+# Optional PlatformIO executable override.
+# PIOX_PIO="$HOME/.platformio/penv/bin/pio"
+
+# Optional PlatformIO Core data directory override.
+# PLATFORMIO_CORE_DIR="$HOME/.platformio"
+
+# Optional Windows esptool path override.
+# PIOX_ESPTOOL_WIN='C:\Python311\Scripts\esptool.exe'
+
+# Select a PlatformIO environment when the project defines multiple environments.
+# PIOX_ENV="release"
+
+# Flash transport and target settings.
+# PIOX_BAUD=460800
+# PIOX_CHIP="esp32s3"
+# PIOX_FLASH_MODE="dio"
+# PIOX_FLASH_FREQ="80m"
+# PIOX_FLASH_SIZE="8MB"
+
+# Flash image offsets.
+# PIOX_BOOTLOADER_OFFSET="0x0"
+# PIOX_PARTITIONS_OFFSET="0x8000"
+# PIOX_BOOT_APP0_OFFSET="0xe000"
+# PIOX_FIRMWARE_OFFSET="0x10000"
+
+# PlatformIO output program name.
+# PIOX_PROGNAME="firmware"
