@@ -1,3 +1,5 @@
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 # piox
 
 `piox` is a small PlatformIO command wrapper for WSL2. It builds projects with PlatformIO inside WSL and flashes ESP32 firmware through a Windows COM port using Windows `esptool.exe`.
