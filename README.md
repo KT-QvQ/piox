@@ -1,3 +1,5 @@
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 # piox
 
 `piox` 是一个面向 WSL2 的轻量 PlatformIO 命令包装器。它在 WSL 中使用 PlatformIO 编译项目，并调用 Windows `esptool.exe` 直接通过 Windows COM 口烧录 ESP32 固件。
