@@ -62,4 +62,4 @@ Flash images, offsets, MCU, and flash settings are read from the active Platform
 
 ## License
 
-[MIT](./LICENSE)
+[MITNC-1.0](./LICENSE)
